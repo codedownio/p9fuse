@@ -1030,6 +1030,36 @@ async fn external_growth_with_pinned_inode() {
     .await;
 }
 
+/// Invalidating the root, spelled `.`, drops its cached attributes, so a file created outside the
+/// mount shows in the root's modification time without anything having looked the file up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalidate_root() {
+    if let Some(reason) = skip_reason() {
+        eprintln!("SKIP invalidate_root: {reason}");
+        return;
+    }
+    with_mount_full(Via::Tcp, Tuning::default(), |mut m| {
+        let before = std::fs::metadata(m.mp).unwrap().modified().unwrap();
+
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(m.export.join("made-outside"), b"x").unwrap();
+        writeln!(m.inval, "inval 1 .").unwrap();
+        let mut reply = String::new();
+        std::io::BufReader::new(&m.inval)
+            .read_line(&mut reply)
+            .unwrap();
+        assert_eq!(reply, "ok 1\n");
+
+        let after = std::fs::metadata(m.mp).unwrap().modified().unwrap();
+        assert!(after > before, "root mtime is still {before:?}");
+        assert_eq!(
+            after,
+            std::fs::metadata(m.export).unwrap().modified().unwrap()
+        );
+    })
+    .await;
+}
+
 /// Invalidating paths deeper than one `Twalk` can carry (16 names), existing or not, works and
 /// doesn't break the connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
