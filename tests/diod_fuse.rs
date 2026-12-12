@@ -1,11 +1,13 @@
-//! End-to-end integration tests: mount a real `diod` export over FUSE (via the public
+//! End-to-end integration tests: mount a real 9p server's export over FUSE (via the public
 //! [`TcpTransport`]) and exercise POSIX semantics + write-back integrity against the underlying
 //! export directory.
 //!
-//! The tests **skip gracefully** (printing why) when `diod`, `/dev/fuse`, or `fusermount3` are
+//! The server is `diod` by default, or `p9serve` with `P9FUSE_TEST_SERVER=p9serve`.
+//!
+//! The tests **skip gracefully** (printing why) when the server, `/dev/fuse`, or `fusermount3` are
 //! unavailable, so `cargo test` is safe to run anywhere. In an environment that has them (e.g. the
-//! nix dev shell, or CI with diod on `PATH`) they run for real. Point at a specific server binary
-//! with `DIOD_BIN=/path/to/diod`.
+//! nix dev shell, or CI with the server on `PATH`) they run for real. Point at a specific server
+//! binary with `DIOD_BIN=/path/to/diod` or `P9SERVE_BIN=/path/to/p9serve`.
 //!
 //! `diod` is run rootless in TCP-listen mode with `-n` (no auth) and `-N` (no userdb), and the
 //! client attaches as the current uid, so `setfsuid` is a no-op and no privilege is required.
@@ -31,14 +33,75 @@ const READY: &str = "__ready__";
 // Environment probing / skip support
 // ---------------------------------------------------------------------------------------------
 
-fn find_diod() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("DIOD_BIN") {
+/// The 9p server the tests run against, chosen with `P9FUSE_TEST_SERVER` (`diod` by default).
+#[derive(Clone, Copy)]
+enum ServerKind {
+    Diod,
+    P9serve,
+}
+
+impl ServerKind {
+    fn from_env() -> ServerKind {
+        match std::env::var("P9FUSE_TEST_SERVER").as_deref() {
+            Err(_) | Ok("" | "diod") => ServerKind::Diod,
+            Ok("p9serve") => ServerKind::P9serve,
+            Ok(other) => panic!("P9FUSE_TEST_SERVER={other}: expected diod or p9serve"),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            ServerKind::Diod => "diod",
+            ServerKind::P9serve => "p9serve",
+        }
+    }
+
+    /// The variable naming a specific binary to run.
+    fn bin_var(self) -> &'static str {
+        match self {
+            ServerKind::Diod => "DIOD_BIN",
+            ServerKind::P9serve => "P9SERVE_BIN",
+        }
+    }
+
+    /// The arguments to serve `export` on `port` of 127.0.0.1, logging to stderr.
+    fn args(self, port: u16, export: &Path) -> Vec<String> {
+        let listen = format!("127.0.0.1:{port}");
+        let export = export.to_str().unwrap().to_string();
+        let args: Vec<&str> = match self {
+            // -f: foreground, -n: no auth, -N: bypass userdb, so a rootless diod needs no
+            // passwd/group entry for our uid
+            ServerKind::Diod => vec![
+                "-f", "-n", "-N", "-L", "stderr", "-l", &listen, "-e", &export,
+            ],
+            ServerKind::P9serve => vec!["--listen", &listen, "--root", &export, "--aname", &export],
+        };
+        args.into_iter().map(String::from).collect()
+    }
+
+    /// Whether a line of the server's log says it is listening.
+    fn says_listening(self, line: &str) -> bool {
+        match self {
+            ServerKind::Diod => line.starts_with("Listening on "),
+            ServerKind::P9serve => line.starts_with("p9serve: listening on "),
+        }
+    }
+}
+
+fn find_server() -> Option<PathBuf> {
+    let kind = ServerKind::from_env();
+    let name = kind.name();
+    if let Ok(p) = std::env::var(kind.bin_var()) {
         let p = PathBuf::from(p);
         if p.exists() {
             return Some(p);
         }
     }
-    if let Ok(o) = Command::new("sh").arg("-c").arg("command -v diod").output() {
+    if let Ok(o) = Command::new("sh")
+        .arg("-c")
+        .arg(format!("command -v {name}"))
+        .output()
+    {
         if o.status.success() {
             let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
             if !s.is_empty() {
@@ -46,11 +109,11 @@ fn find_diod() -> Option<PathBuf> {
             }
         }
     }
-    // Fallback: a diod built into the nix store (useful on Nix/NixOS systems).
+    // Fallback: one built into the nix store (useful on Nix/NixOS systems).
     if let Ok(rd) = std::fs::read_dir("/nix/store") {
         for e in rd.flatten() {
-            if e.file_name().to_string_lossy().contains("diod") {
-                let cand = e.path().join("bin/diod");
+            if e.file_name().to_string_lossy().contains(name) {
+                let cand = e.path().join("bin").join(name);
                 if cand.exists() {
                     return Some(cand);
                 }
@@ -78,8 +141,13 @@ fn fusermount_bin() -> Option<&'static str> {
 
 /// Returns the reason to skip, or `None` if the environment can run the test.
 fn skip_reason() -> Option<String> {
-    if find_diod().is_none() {
-        return Some("diod not found (set DIOD_BIN or put diod on PATH)".into());
+    if find_server().is_none() {
+        let kind = ServerKind::from_env();
+        return Some(format!(
+            "{name} not found (set {var} or put {name} on PATH)",
+            name = kind.name(),
+            var = kind.bin_var()
+        ));
     }
     if !Path::new("/dev/fuse").exists() {
         return Some("/dev/fuse missing".into());
@@ -102,42 +170,33 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// A rootless `diod` serving a fresh temp directory over TCP. Killed on drop.
-struct Diod {
+/// A rootless 9p server serving a fresh temp directory over TCP. Killed on drop.
+struct Server {
     child: Child,
     export: TempDir,
     port: u16,
 }
 
-impl Diod {
-    /// Start diod on a free port. The port is only free when we look: another test may take it
-    /// before diod binds it, so wait for diod itself to say it is listening, and try another port
-    /// if it couldn't bind. Two diods can even both bind the port, as diod sets SO_REUSEADDR and
-    /// says "Listening on" before it calls listen(), which then fails for the second; so also check
-    /// that the listening socket is this diod's before using the port.
-    fn start() -> Diod {
-        let diod = find_diod().expect("diod (checked by skip_reason)");
+impl Server {
+    /// Start the server on a free port. The port is only free when we look: another test may take
+    /// it before the server binds it, so wait for the server itself to say it is listening, and try
+    /// another port if it couldn't bind. Two diods can even both bind the port, as diod sets
+    /// SO_REUSEADDR and says "Listening on" before it calls listen(), which then fails for the
+    /// second; so also check that the listening socket is this server's before using the port.
+    fn start() -> Server {
+        let kind = ServerKind::from_env();
+        let bin = find_server().expect("9p server (checked by skip_reason)");
         let export = tempfile::tempdir().unwrap();
         for _ in 0..20 {
             let port = free_port();
-            let mut child = Command::new(&diod)
-                .args([
-                    "-f", // foreground
-                    "-n", // no auth
-                    "-N", // bypass userdb, so a rootless diod needs no passwd/group entry for our uid
-                    "-L",
-                    "stderr",
-                    "-l",
-                    &format!("127.0.0.1:{port}"),
-                    "-e",
-                    export.path().to_str().unwrap(),
-                ])
+            let mut child = Command::new(&bin)
+                .args(kind.args(port, export.path()))
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
-                .expect("spawn diod");
-            if diod_listening(&mut child) && owns_listener(&mut child, port) {
-                return Diod {
+                .expect("spawn 9p server");
+            if server_listening(kind, &mut child) && owns_listener(&mut child, port) {
+                return Server {
                     child,
                     export,
                     port,
@@ -146,7 +205,7 @@ impl Diod {
             let _ = child.kill();
             let _ = child.wait();
         }
-        panic!("diod could not start listening on a free port");
+        panic!("{} could not start listening on a free port", kind.name());
     }
 
     fn export(&self) -> &Path {
@@ -154,26 +213,27 @@ impl Diod {
     }
 }
 
-/// Read diod's log until it says it is listening (true) or exits without doing so (false). The rest
-/// of the log goes to stderr, with a prefix, so a failure shows diod's side of it.
-fn diod_listening(child: &mut Child) -> bool {
-    let stderr = child.stderr.take().expect("diod stderr piped");
+/// Read the server's log until it says it is listening (true) or exits without doing so (false).
+/// The rest of the log goes to stderr, with a prefix, so a failure shows the server's side of it.
+fn server_listening(kind: ServerKind, child: &mut Child) -> bool {
+    let name = kind.name();
+    let stderr = child.stderr.take().expect("server stderr piped");
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut lines = std::io::BufReader::new(stderr).lines();
         for line in lines.by_ref() {
             match line {
-                Ok(l) if l.starts_with("Listening on ") => {
+                Ok(l) if kind.says_listening(&l) => {
                     let _ = tx.send(true);
                     break;
                 }
-                Ok(l) => eprintln!("diod: {l}"),
+                Ok(l) => eprintln!("{name}: {l}"),
                 Err(_) => break,
             }
         }
         let _ = tx.send(false);
         for l in lines.map_while(Result::ok) {
-            eprintln!("diod: {l}");
+            eprintln!("{name}: {l}");
         }
     });
     rx.recv_timeout(Duration::from_secs(10)).unwrap_or(false)
@@ -225,7 +285,7 @@ fn socket_inodes(pid: u32) -> Vec<u64> {
         .collect()
 }
 
-impl Drop for Diod {
+impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -277,14 +337,14 @@ async fn unmount_and_join(
 
 /// Run the binary to mount `diod`'s export at `mp`, keeping its stdin open, and wait until the
 /// mount is up.
-fn spawn_binary(diod: &Diod, mp: &Path) -> Child {
-    std::fs::write(diod.export().join(READY), b"1").unwrap();
+fn spawn_binary(server: &Server, mp: &Path) -> Child {
+    std::fs::write(server.export().join(READY), b"1").unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_p9fuse"))
         .arg("mount9p-fuse")
-        .arg(format!("--connect=tcp://127.0.0.1:{}", diod.port))
+        .arg(format!("--connect=tcp://127.0.0.1:{}", server.port))
         .arg(format!("--uid={}", nix::unistd::geteuid()))
         .arg("--aname")
-        .arg(diod.export())
+        .arg(server.export())
         .arg(mp)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -450,12 +510,12 @@ async fn with_mount_full<F>(via: Via, tuning: Tuning, body: F)
 where
     F: FnOnce(Mounted<'_>) + Send + 'static,
 {
-    let diod = Diod::start();
+    let server = Server::start();
     // Seed a readiness sentinel in the export; it appears through the mount once FUSE is live.
-    std::fs::write(diod.export().join(READY), b"1").unwrap();
+    std::fs::write(server.export().join(READY), b"1").unwrap();
 
-    let tcp_addr = format!("127.0.0.1:{}", diod.port);
-    let aname = diod.export().to_string_lossy().into_owned();
+    let tcp_addr = format!("127.0.0.1:{}", server.port);
+    let aname = server.export().to_string_lossy().into_owned();
     let uid = nix::unistd::geteuid().as_raw();
 
     // Resolve the connect target, starting a relay to diod's TCP port for non-TCP transports.
@@ -521,7 +581,7 @@ where
     }
 
     let mp_body = mp.clone();
-    let export = diod.export().to_path_buf();
+    let export = server.export().to_path_buf();
     let outcome = tokio::task::spawn_blocking(move || {
         body(Mounted {
             mp: &mp_body,
@@ -539,7 +599,7 @@ where
     // Surface a body panic first (more informative), then any mount error.
     outcome.expect("test body panicked");
     mount_result.expect("mount() returned an error");
-    drop(diod);
+    drop(server);
     drop(reldir);
     drop(mountpoint);
 }
@@ -926,13 +986,13 @@ async fn readdirplus_dotdot_leaves_parent_usable() {
 /// the raw 9p layer, below the FUSE inode/fid bookkeeping.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn client_rename_then_walk() {
-    if find_diod().is_none() {
-        eprintln!("SKIP client_rename_then_walk: diod not found");
+    if find_server().is_none() {
+        eprintln!("SKIP client_rename_then_walk: 9p server not found");
         return;
     }
-    let diod = Diod::start();
-    let addr = format!("127.0.0.1:{}", diod.port);
-    let aname = diod.export().to_string_lossy().into_owned();
+    let server = Server::start();
+    let addr = format!("127.0.0.1:{}", server.port);
+    let aname = server.export().to_string_lossy().into_owned();
     let uid = nix::unistd::geteuid().as_raw();
     let gid = nix::unistd::getegid().as_raw();
 
@@ -1551,9 +1611,9 @@ fn binary_exits_after_unmount_with_stdin_open() {
         eprintln!("skipping: {why}");
         return;
     }
-    let diod = Diod::start();
+    let server = Server::start();
     let mountpoint = tempfile::tempdir().unwrap();
-    let mut child = KillOnDrop(spawn_binary(&diod, mountpoint.path()));
+    let mut child = KillOnDrop(spawn_binary(&server, mountpoint.path()));
 
     umount(mountpoint.path());
     let status = wait_exit(&mut child.0, Duration::from_secs(10));
@@ -1571,10 +1631,10 @@ fn binary_exits_once_files_close_after_lazy_unmount() {
         eprintln!("skipping: {why}");
         return;
     }
-    let diod = Diod::start();
+    let server = Server::start();
     let mountpoint = tempfile::tempdir().unwrap();
     let mp = mountpoint.path();
-    let mut child = KillOnDrop(spawn_binary(&diod, mp));
+    let mut child = KillOnDrop(spawn_binary(&server, mp));
     let mut f = std::fs::File::create(mp.join("f")).unwrap();
     f.write_all(b"before ").unwrap();
 
@@ -1594,7 +1654,7 @@ fn binary_exits_once_files_close_after_lazy_unmount() {
         "p9fuse exited with {status:?}"
     );
     assert_eq!(
-        std::fs::read(diod.export().join("f")).unwrap(),
+        std::fs::read(server.export().join("f")).unwrap(),
         b"before after"
     );
 }

@@ -5,6 +5,12 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.11";
     crane.url = "github:ipetkov/crane";
     flake-utils.url = "github:numtide/flake-utils";
+    # A second 9p server for the integration tests.
+    p9serve = {
+      url = "github:codedownio/p9serve";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.flake-utils.follows = "flake-utils";
+    };
     # RustSec security advisories, for the audit check. `nix flake update advisory-db` refreshes it.
     advisory-db = {
       url = "github:rustsec/advisory-db";
@@ -12,7 +18,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, crane, flake-utils, advisory-db }:
+  outputs = { self, nixpkgs, crane, flake-utils, p9serve, advisory-db }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = import nixpkgs { inherit system; };
@@ -38,14 +44,15 @@
           inherit cargoArtifacts;
           # The integration tests (tests/diod_fuse.rs) need /dev/fuse and a real mount, which the nix
           # build sandbox can't provide. They run under `nix develop` in CI instead -- see
-          # .github/workflows/ci.yml. (They also skip gracefully when diod/FUSE are unavailable.)
+          # .github/workflows/ci.yml. (They also skip gracefully when the 9p server or FUSE are unavailable.)
           doCheck = false;
         });
 
-        # Runtime tools the integration tests drive: a 9p2000.L server (diod) and FUSE userspace.
-        # diod is built at 1.1.0 (nixpkgs is 1.0.24, which lacks Trenameat -- see nix/diod.nix).
+        # Runtime tools the integration tests drive: 9p2000.L servers (diod and p9serve) and FUSE
+        # userspace. diod is built at 1.1.0 (nixpkgs is 1.0.24, which lacks Trenameat -- see
+        # nix/diod.nix).
         diod = pkgs.callPackage ./nix/diod.nix { };
-        testTools = [ diod pkgs.fuse3 ];
+        testTools = [ diod p9serve.packages.${system}.default pkgs.fuse3 ];
       in
       {
         packages.default = p9fuse;

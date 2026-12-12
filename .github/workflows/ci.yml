@@ -29,3 +29,6 @@ jobs:
       # Prepend /usr/bin so the setuid system fusermount3 wins over the dev shell's.
       - name: integration tests (diod + FUSE)
         run: nix develop -c bash -c 'export PATH="/usr/bin:$PATH"; cargo test'
+
+      - name: integration tests (p9serve + FUSE)
+        run: nix develop -c bash -c 'export PATH="/usr/bin:$PATH"; P9FUSE_TEST_SERVER=p9serve cargo test --test diod_fuse'
