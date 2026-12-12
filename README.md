@@ -129,8 +129,9 @@ made safe by an invalidation channel that evicts stale entries on demand.
 
 ## Status
 
-The test suite mounts a real `diod` export over FUSE (POSIX semantics, rename,
-write-back) across the TCP/Unix/WebSocket transports and unit-tests the 9p wire
+The test suite mounts a real export over FUSE (POSIX semantics, rename,
+write-back) across the TCP/Unix/WebSocket transports, against both `diod` and
+[`p9serve`](https://github.com/codedownio/p9serve), and unit-tests the 9p wire
 codec; an `unpfs` (rs9p) interop target is on the roadmap.
 
 ## License

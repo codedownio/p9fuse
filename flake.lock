@@ -65,12 +65,36 @@
         "type": "github"
       }
     },
+    "p9serve": {
+      "inputs": {
+        "flake-utils": [
+          "flake-utils"
+        ],
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797050661,
+        "narHash": "sha256-CyOxcU4kT4ULqEO5Awx8i5rEZMQP8r40wGF96jIAgRU=",
+        "owner": "codedownio",
+        "repo": "p9serve",
+        "rev": "572390614e315bbcb1aa322bec873d0d1bb23ac9",
+        "type": "github"
+      },
+      "original": {
+        "owner": "codedownio",
+        "repo": "p9serve",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "advisory-db": "advisory-db",
         "crane": "crane",
         "flake-utils": "flake-utils",
-        "nixpkgs": "nixpkgs"
+        "nixpkgs": "nixpkgs",
+        "p9serve": "p9serve"
       }
     },
     "systems": {

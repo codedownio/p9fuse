@@ -4,7 +4,7 @@
 //! clients, relative to the mount root. Each gets exactly one reply line once it has been applied:
 //! `ok <id>` (or `ok <path>`), or `err <id> <reason>` if the path can't be decoded.
 
-use super::qid_to_ino;
+use super::{qid_to_ino, ROOT_INO};
 use crate::client::NineClient;
 use fuser::Notifier;
 use std::ffi::OsStr;
@@ -63,11 +63,18 @@ impl Invalidator {
     }
 
     /// Drop the dentry for `path` (so the next access looks it up again) and its inode's cached
-    /// attributes and data. A path that doesn't resolve any more (deleted or renamed) only has its
+    /// attributes and data. An empty path or `.` is the mount root. A path that doesn't resolve any more (deleted or renamed) only has its
     /// dentry dropped.
     async fn invalidate(self: &Arc<Self>, path: &str) {
-        let comps: Vec<&str> = path.trim().split('/').filter(|s| !s.is_empty()).collect();
+        let comps: Vec<&str> = path
+            .trim()
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
         let Some((name, parent)) = comps.split_last() else {
+            // The root has no dentry of its own to drop, and not every server walks ".".
+            let r = self.notify(|n| n.inval_inode(ROOT_INO, 0, 0)).await;
+            tracing::info!(path, result = ?r, "mount9p-fuse: inval_inode (root)");
             return;
         };
         // No file has a longer name, and 9p can't send one over 65535 bytes.
