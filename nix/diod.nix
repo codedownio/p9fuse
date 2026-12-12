@@ -1,4 +1,4 @@
-# diod 1.1.0 — a userspace 9p2000.L server, used by the integration tests (tests/diod_fuse.rs).
+# diod 1.1.0 — a userspace 9p2000.L server, used by the integration tests (tests/fuse_mount.rs).
 #
 # Built from source rather than nixpkgs' `diod` because the pinned nixpkgs is still on 1.0.24, which
 # predates `Trenameat`/`Tunlinkat` (a 1.0.24 server answers Trenameat with EOPNOTSUPP, so the rename

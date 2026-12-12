@@ -42,7 +42,7 @@
 
         p9fuse = craneLib.buildPackage (commonArgs // {
           inherit cargoArtifacts;
-          # The integration tests (tests/diod_fuse.rs) need /dev/fuse and a real mount, which the nix
+          # The integration tests (tests/fuse_mount.rs) need /dev/fuse and a real mount, which the nix
           # build sandbox can't provide. They run under `nix develop` in CI instead -- see
           # .github/workflows/ci.yml. (They also skip gracefully when the 9p server or FUSE are unavailable.)
           doCheck = false;
